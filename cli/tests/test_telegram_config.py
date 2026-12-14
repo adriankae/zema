@@ -319,3 +319,37 @@ def test_setup_telegram_json_does_not_leak_secrets(monkeypatch, tmp_path, capsys
     assert payload["status"] == "ok"
     assert "api-secret" not in json.dumps(payload)
     assert "bot-secret" not in json.dumps(payload)
+
+
+@pytest.mark.parametrize("status_code", [401, 404])
+def test_validate_bot_token_rejected_token_is_distinct(monkeypatch, status_code):
+    from czm_cli.telegram import setup as telegram_setup
+
+    response = type("Response", (), {"status_code": status_code})()
+    monkeypatch.setattr(telegram_setup.httpx, "get", lambda *args, **kwargs: response)
+
+    with pytest.raises(telegram_setup.TelegramTokenRejected) as excinfo:
+        telegram_setup.validate_bot_token("token")
+    assert str(excinfo.value) == "Telegram bot token validation failed"
+
+
+def test_validate_bot_token_network_and_server_errors_are_not_rejections(monkeypatch):
+    import httpx
+
+    from czm_cli.errors import CzmError
+    from czm_cli.telegram import setup as telegram_setup
+
+    def unreachable(*args, **kwargs):
+        raise httpx.ConnectError("[Errno -3] Temporary failure in name resolution")
+
+    monkeypatch.setattr(telegram_setup.httpx, "get", unreachable)
+    with pytest.raises(CzmError) as excinfo:
+        telegram_setup.validate_bot_token("token")
+    assert not isinstance(excinfo.value, telegram_setup.TelegramTokenRejected)
+    assert isinstance(excinfo.value.__cause__, httpx.ConnectError)
+
+    response = type("Response", (), {"status_code": 502})()
+    monkeypatch.setattr(telegram_setup.httpx, "get", lambda *args, **kwargs: response)
+    with pytest.raises(CzmError) as excinfo:
+        telegram_setup.validate_bot_token("token")
+    assert not isinstance(excinfo.value, telegram_setup.TelegramTokenRejected)

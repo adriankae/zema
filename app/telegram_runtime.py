@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import logging
 import asyncio
+import re
 import threading
 import time
 from asyncio import AbstractEventLoop
@@ -9,6 +10,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from sqlalchemy.orm import Session
+from telegram.error import InvalidToken
 
 from app.core.config import settings
 from app.core.database import SessionLocal
@@ -27,13 +29,38 @@ from app.telegram_settings import (
 
 from czm_cli.config import AppConfig, TelegramConfig
 from czm_cli.client import CzmClient
+from czm_cli.errors import ConfigError
 from czm_cli.telegram.runtime import TelegramRuntime, build_application
 from czm_cli.telegram.config import validate_telegram_config
-from czm_cli.telegram.setup import validate_bot_token
+from czm_cli.telegram.setup import TelegramTokenRejected, validate_bot_token
 
 
 logger = logging.getLogger(__name__)
 RECONCILE_INTERVAL_SECONDS = 5
+RETRY_BASE_SECONDS = 5
+RETRY_MAX_SECONDS = 60
+_BOT_TOKEN = re.compile(r"\d{6,12}:[A-Za-z0-9_-]{30,}")
+
+
+class TelegramSetupIncomplete(ValueError):
+    """The settings lack something only the user can add, so retrying cannot help."""
+
+
+# Only these switch the bot off. Anything else (DNS or network down, Telegram errors,
+# database hiccups) keeps it enabled and is retried with backoff.
+PERMANENT_FAILURES = (TelegramSetupIncomplete, ConfigError, TelegramTokenRejected, InvalidToken)
+
+
+def is_permanent_failure(exc: BaseException) -> bool:
+    return isinstance(exc, PERMANENT_FAILURES)
+
+
+def describe_failure(exc: BaseException) -> str:
+    """The error and its underlying cause, e.g. the DNS error behind a failed token check."""
+    message = str(exc) or exc.__class__.__name__
+    if exc.__cause__ is not None and str(exc.__cause__):
+        message = f"{message}: {exc.__cause__}"
+    return _BOT_TOKEN.sub("<token>", message)
 
 
 @dataclass(slots=True)
@@ -43,9 +70,16 @@ class BotWorker:
     loop: AbstractEventLoop | None = None
 
 
+@dataclass(slots=True)
+class RetryState:
+    failures: int = 0
+    retry_at: float = 0.0
+
+
 class TelegramBotManager:
     def __init__(self) -> None:
         self._workers: dict[int, BotWorker] = {}
+        self._retries: dict[int, RetryState] = {}
         self._lock = threading.Lock()
 
     def is_running(self, account_id: int) -> bool:
@@ -55,12 +89,12 @@ class TelegramBotManager:
     def start_for_account(self, db: Session, account: Account) -> None:
         row = get_telegram_settings(db, account)
         if row is None:
-            raise ValueError("telegram settings not configured")
+            raise TelegramSetupIncomplete("telegram settings not configured")
         token = decrypt_secret(row.bot_token_encrypted)
         if not token:
-            raise ValueError("telegram bot token is required")
+            raise TelegramSetupIncomplete("telegram bot token is required")
         if not row.allowed_chat_ids:
-            raise ValueError("at least one allowed chat id is required")
+            raise TelegramSetupIncomplete("at least one allowed chat id is required")
         with self._lock:
             worker = self._workers.get(account.id)
             if worker and worker.thread.is_alive():
@@ -121,21 +155,18 @@ class TelegramBotManager:
                 if account is None:
                     continue
                 if not row.is_enabled:
+                    self._clear_retry(row.account_id)
                     if self.is_running(row.account_id):
                         self.stop_for_account(db, account)
                         logger.info("Stopped Telegram bot worker for disabled account %s", row.account_id)
                     continue
+                if self._waiting_to_retry(row.account_id):
+                    continue
                 try:
                     self.start_for_account(db, account)
                 except Exception as exc:
-                    row.last_error = str(exc)
-                    row.is_enabled = False
-                    row.runtime_status = RUNTIME_NEEDS_ATTENTION
-                    row.runtime_last_seen_at = utc_now()
-                    row.updated_at = utc_now()
-                    db.add(row)
-                    db.commit()
-                    logger.exception("Failed to start Telegram bot for account %s", row.account_id)
+                    db.rollback()
+                    self._record_failure(db, row, exc)
             for account_id in self._running_account_ids() - configured_account_ids:
                 self._stop_worker(account_id)
                 logger.info("Stopped Telegram bot worker for reset account %s", account_id)
@@ -159,6 +190,54 @@ class TelegramBotManager:
             for account_id in stopped:
                 self._workers.pop(account_id, None)
 
+    def _waiting_to_retry(self, account_id: int) -> bool:
+        with self._lock:
+            state = self._retries.get(account_id)
+            return state is not None and time.monotonic() < state.retry_at
+
+    def _schedule_retry(self, account_id: int, *, ran_for: float = 0.0) -> int:
+        """Wait 5 s, 10 s, 20 s ... up to 60 s. A worker that had been up a while starts over at 5 s."""
+        with self._lock:
+            state = self._retries.setdefault(account_id, RetryState())
+            if ran_for >= RETRY_MAX_SECONDS:
+                state.failures = 0
+            state.failures += 1
+            delay = min(RETRY_MAX_SECONDS, RETRY_BASE_SECONDS * 2 ** min(state.failures - 1, 10))
+            state.retry_at = time.monotonic() + delay
+            return delay
+
+    def _clear_retry(self, account_id: int) -> None:
+        with self._lock:
+            self._retries.pop(account_id, None)
+
+    def _record_failure(
+        self,
+        db: Session,
+        row: TelegramBotSettings,
+        exc: BaseException,
+        *,
+        ran_for: float = 0.0,
+        worker_stopped: bool = False,
+    ) -> None:
+        now = utc_now()
+        error = describe_failure(exc)
+        if is_permanent_failure(exc):
+            self._clear_retry(row.account_id)
+            row.is_enabled = False
+            row.last_error = error
+            logger.exception("Telegram bot for account %s stopped and was disabled", row.account_id)
+        else:
+            delay = self._schedule_retry(row.account_id, ran_for=ran_for)
+            row.last_error = f"{error} (retrying in {delay} s)"
+            logger.warning("Telegram bot for account %s failed, retrying in %s s: %s", row.account_id, delay, error)
+        row.runtime_status = RUNTIME_NEEDS_ATTENTION
+        row.runtime_last_seen_at = now
+        if worker_stopped:
+            row.stopped_at = now
+        row.updated_at = now
+        db.add(row)
+        db.commit()
+
     def _run(
         self,
         account_id: int,
@@ -181,6 +260,7 @@ class TelegramBotManager:
                 allow_adherence_rebuild=allow_adherence_rebuild,
             ),
         )
+        started = time.monotonic()
         try:
             loop = asyncio.new_event_loop()
             asyncio.set_event_loop(loop)
@@ -202,19 +282,13 @@ class TelegramBotManager:
             finally:
                 client.close()
         except Exception as exc:
-            logger.exception("Telegram bot stopped for account %s", account_id)
             db = SessionLocal()
             try:
                 row = db.query(TelegramBotSettings).filter(TelegramBotSettings.account_id == account_id).one_or_none()
-                if row is not None:
-                    row.last_error = str(exc)
-                    row.is_enabled = False
-                    row.runtime_status = RUNTIME_NEEDS_ATTENTION
-                    row.runtime_last_seen_at = utc_now()
-                    row.stopped_at = utc_now()
-                    row.updated_at = row.stopped_at
-                    db.add(row)
-                    db.commit()
+                if row is None:
+                    logger.exception("Telegram bot stopped for account %s", account_id)
+                else:
+                    self._record_failure(db, row, exc, ran_for=time.monotonic() - started, worker_stopped=True)
             finally:
                 db.close()
 
@@ -248,7 +322,11 @@ def main() -> None:
     logging.getLogger("httpx").setLevel(logging.WARNING)
     logger.info("Starting Zema Telegram runtime")
     while True:
-        telegram_bot_manager.reconcile()
+        try:
+            telegram_bot_manager.reconcile()
+        except Exception:
+            # e.g. the database is briefly unreachable: keep running bots alive and try again.
+            logger.exception("Telegram reconcile failed, trying again in %s s", RECONCILE_INTERVAL_SECONDS)
         time.sleep(RECONCILE_INTERVAL_SECONDS)
 
 

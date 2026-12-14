@@ -12,6 +12,10 @@ from czm_cli.errors import CzmError, EXIT_CONFLICT, EXIT_USAGE
 from czm_cli.telegram.config import validate_telegram_config
 
 
+class TelegramTokenRejected(CzmError):
+    """Telegram refused the bot token itself (HTTP 401/404), so retrying cannot help."""
+
+
 @dataclass(slots=True)
 class TelegramBotInfo:
     username: str
@@ -58,6 +62,8 @@ def validate_bot_token(bot_token: str) -> TelegramBotInfo:
         response = httpx.get(f"https://api.telegram.org/bot{bot_token}/getMe", timeout=10)
     except httpx.HTTPError as exc:
         raise CzmError("Telegram bot token validation failed", exit_code=EXIT_CONFLICT) from exc
+    if response.status_code in (401, 404):
+        raise TelegramTokenRejected("Telegram bot token validation failed", exit_code=EXIT_CONFLICT)
     if response.status_code >= 400:
         raise CzmError("Telegram bot token validation failed", exit_code=EXIT_CONFLICT)
     result = response.json().get("result")
